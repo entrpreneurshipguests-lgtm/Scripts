@@ -1,0 +1,218 @@
+local Core = _G.AlaVuelaCore
+assert(Core and Core.Loaded, "AlaVuela_Core must load before AlaVuela_AutoPlay")
+
+local Players = Core.Services.Players
+local Workspace = Core.Services.Workspace
+local RunService = Core.Services.RunService
+local LocalPlayer = Core.Services.LocalPlayer
+local PathfindingService = game:GetService("PathfindingService")
+local CollectionService = game:GetService("CollectionService")
+
+local renderFolder = Workspace:FindFirstChild("AlaVuelaPathRender") or Instance.new("Folder")
+renderFolder.Name = "AlaVuelaPathRender"
+renderFolder.Parent = Workspace
+
+local destMarker = Instance.new("Part")
+destMarker.Size = Vector3.new(1.1, 0.25, 1.1) destMarker.Anchored = true destMarker.CanCollide = false
+destMarker.Material = Enum.Material.Neon destMarker.Color = Core.Theme.Sheriff destMarker.Transparency = 1
+destMarker.Parent = renderFolder
+
+local pathLine = Instance.new("Part")
+pathLine.Size = Vector3.new(0.18, 0.18, 1) pathLine.Anchored = true pathLine.CanCollide = false
+pathLine.Material = Enum.Material.Neon pathLine.Color = Core.Theme.Sheriff pathLine.Transparency = 1
+pathLine.Parent = renderFolder
+
+local Bot = {
+	Params = RaycastParams.new(),
+	Heading = Vector3.new(0, 0, -1),
+	RoamGoal = nil,
+	RoamExpires = 0,
+	HideSpot = nil,
+	HideExpires = 0,
+	Waypoints = {},
+	WpIndex = 1,
+	LastPathAt = 0,
+	StuckPos = nil,
+	StuckAt = 0,
+	LastJump = 0,
+	LastShot = 0,
+	LastThrow = 0,
+	LastIdleChat = 0,
+	BackOffUntil = 0,
+	BackOffDir = Vector3.zero,
+	JukeUntil = 0,
+	JukeDir = Vector3.zero,
+	ClimbPart = nil,
+	ClimbUntil = 0,
+	LobbyTarget = nil,
+	LobbyUntil = 0,
+	LobbyCooldown = 0,
+	LobbySpoken = false,
+	LobbyVisited = {},
+}
+Bot.Params.FilterType = Enum.RaycastFilterType.Exclude
+
+local function setVisual(origin, dest, on)
+	if not on or not origin or not dest or (dest - origin).Magnitude < 1.5 then
+		destMarker.Transparency = 1 pathLine.Transparency = 1 return
+	end
+	local d = dest - origin
+	destMarker.Transparency = 0.25 destMarker.Position = dest + Vector3.new(0, 0.25, 0)
+	pathLine.Transparency = 0.45 pathLine.Size = Vector3.new(0.16, 0.16, d.Magnitude)
+	pathLine.CFrame = CFrame.lookAt(origin, dest) * CFrame.new(0, 0, -d.Magnitude * 0.5)
+end
+
+local function getTool(kind)
+	for _, c in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+		if c then
+			for _, item in ipairs(c:GetChildren()) do
+				if item:IsA("Tool") then
+					local n = item.Name:lower()
+					if kind == "gun" and (Core.Weapons.Revolvers[n] or n:find("gun") or n:find("revolver")) then return item end
+					if kind == "knife" and (Core.Weapons.Knives[n] or n:find("knife") or n:find("blade")) then return item end
+				end
+			end
+		end
+	end
+end
+
+local function avoidDir(char, root, desired)
+	Bot.Params.FilterDescendantsInstances = { char, renderFolder }
+	local origin = root.Position + Vector3.new(0, 0.4, 0)
+	local hit = Workspace:Raycast(origin, desired * 9, Bot.Params)
+	if not hit or not Core.IsBlockedPart(hit.Instance) then return desired end
+	local base = math.atan2(desired.Z, desired.X)
+	local best, bestScore = desired, -math.huge
+	for _, off in ipairs({ -0.4, 0.4, -0.8, 0.8, -1.2, 1.2, -1.6, 1.6, math.pi }) do
+		local c = Vector3.new(math.cos(base + off), 0, math.sin(base + off))
+		local h = Workspace:Raycast(origin, c * 12, Bot.Params)
+		local sc = (h and Core.IsBlockedPart(h.Instance) and h.Distance or 12) * 2 + c:Dot(desired) * 3.5
+		if sc > bestScore then bestScore = sc best = c end
+	end
+	return best
+end
+
+local function pickRoam(char, root, exclude)
+	if Core.IsOnHouseMap() and #Core.Map.GoodParts > 0 then
+		for _ = 1, 16 do
+			local p = Core.Map.GoodParts[math.random(1, #Core.Map.GoodParts)]
+			local d = (p - root.Position).Magnitude
+			if d > 6 and d < 75 and (not exclude or (p - exclude).Magnitude > 10) then return p end
+		end
+	end
+	local ang = math.random() * math.pi * 2
+	return root.Position + Vector3.new(math.cos(ang), 0, math.sin(ang)) * math.random(22, 42)
+end
+
+local function fireGun(target)
+	local now = os.clock()
+	if now - Bot.LastShot < 2.2 then return end
+	local gun = getTool("gun")
+	local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	local tChar = target and target.Character
+	local tRoot = tChar and tChar:FindFirstChild("HumanoidRootPart")
+	if not gun or not myRoot or not tRoot then return end
+	pcall(function() LocalPlayer.Character:FindFirstChildOfClass("Humanoid"):EquipTool(gun) end)
+	Bot.LastShot = now
+	local aim = tRoot.Position + ((tRoot.AssemblyLinearVelocity or Vector3.zero) * 0.14)
+	pcall(function() gun:Activate() end)
+	if Core.Remotes.Revolver and Core.Remotes.Revolver:IsA("RemoteEvent") then
+		pcall(function() Core.Remotes.Revolver:FireServer(gun, aim) end)
+	end
+	Core.SendChat(Core.Chat.ShotMessage)
+end
+
+local function stepAutoPlay()
+	if not Core.Flags.AutoPlayEnabled then
+		Bot.RoamGoal = nil Bot.HideSpot = nil Bot.Waypoints = {} setVisual(nil, nil, false) return
+	end
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not root or not hum or hum.Health <= 0 then setVisual(nil, nil, false) return end
+
+	local now = os.clock()
+	if not Core.Round.InRound or Core.IsNearLobby() then
+		if not Bot.RoamGoal or now >= Bot.RoamExpires or (root.Position - Bot.RoamGoal).Magnitude < 5.5 then
+			Bot.RoamGoal = pickRoam(char, root, Bot.RoamGoal)
+			Bot.RoamExpires = now + math.random(4, 7)
+		end
+		local flat = Vector3.new(Bot.RoamGoal.X - root.Position.X, 0, Bot.RoamGoal.Z - root.Position.Z)
+		setVisual(root.Position, Bot.RoamGoal, true)
+		if flat.Magnitude > 1.2 then
+			Bot.Heading = Bot.Heading:Lerp(avoidDir(char, root, flat.Unit), 0.22).Unit
+			hum:Move(Bot.Heading, false)
+		end
+		return
+	end
+
+	local red, blue = Core.CheckInventory(LocalPlayer, char)
+	local targetPos
+	if red then
+		local best, bestD = nil, math.huge
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LocalPlayer and Core.IsAlive(p) and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
+				local d = (p.Character.HumanoidRootPart.Position - root.Position).Magnitude
+				if d < bestD then bestD = d best = p end
+			end
+		end
+		if best then
+			targetPos = best.Character.HumanoidRootPart.Position
+			if bestD <= 18 and now - Bot.LastThrow >= 0.45 then
+				local knife = getTool("knife")
+				if knife then
+					Bot.LastThrow = now
+					pcall(function() hum:EquipTool(knife) knife:Activate() end)
+					if Core.Remotes.Knife and Core.Remotes.Knife:IsA("RemoteEvent") then
+						pcall(function() Core.Remotes.Knife:FireServer(knife, "Throw", targetPos) end)
+					end
+				end
+			end
+		end
+	else
+		local mRoot = Core.Tracker.MurderPlayer and Core.IsAlive(Core.Tracker.MurderPlayer) and Core.Tracker.MurderPlayer.Character and Core.Tracker.MurderPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if mRoot and (mRoot.Position - root.Position).Magnitude < 36 then
+			local away = Vector3.new(root.Position.X - mRoot.Position.X, 0, root.Position.Z - mRoot.Position.Z)
+			if away.Magnitude > 0.1 then targetPos = root.Position + away.Unit * 24 end
+		end
+		if blue and Core.Tracker.MurderPlayer then fireGun(Core.Tracker.MurderPlayer) end
+	end
+
+	if not targetPos then
+		if not Bot.RoamGoal or now >= Bot.RoamExpires or (root.Position - Bot.RoamGoal).Magnitude < 5.5 then
+			Bot.RoamGoal = pickRoam(char, root, Bot.RoamGoal)
+			Bot.RoamExpires = now + math.random(4, 7)
+		end
+		targetPos = Bot.RoamGoal
+	end
+
+	if (targetPos - root.Position).Magnitude > 18 and now - Bot.LastPathAt >= 1.25 then
+		Bot.LastPathAt = now
+		local path = PathfindingService:CreatePath({ AgentRadius = 2.2, AgentHeight = 5.4, AgentCanJump = false })
+		if pcall(function() path:ComputeAsync(root.Position, targetPos) end) and path.Status == Enum.PathStatus.Success then
+			Bot.Waypoints = path:GetWaypoints() Bot.WpIndex = 2
+		else
+			Bot.Waypoints = {}
+		end
+	end
+
+	local dest = targetPos
+	if Bot.Waypoints[Bot.WpIndex] then
+		dest = Bot.Waypoints[Bot.WpIndex].Position
+		if (dest - root.Position).Magnitude < 5.5 then Bot.WpIndex += 1 end
+	end
+
+	setVisual(root.Position, dest, true)
+	local flat = Vector3.new(dest.X - root.Position.X, 0, dest.Z - root.Position.Z)
+	if flat.Magnitude > 1.2 then
+		Bot.Heading = Bot.Heading:Lerp(avoidDir(char, root, flat.Unit), 0.22).Unit
+		hum:Move(Bot.Heading, false)
+	end
+end
+
+Core.ResetSignal.Event:Connect(function()
+	Bot.RoamGoal = nil Bot.HideSpot = nil Bot.Waypoints = {} Bot.WpIndex = 1 setVisual(nil, nil, false)
+end)
+
+pcall(function() RunService:UnbindFromRenderStep("AlaVuelaAutoPlayMove") end)
+RunService:BindToRenderStep("AlaVuelaAutoPlayMove", Enum.RenderPriority.Input.Value + 1, stepAutoPlay)
